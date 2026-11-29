@@ -260,28 +260,48 @@ const partsToNode = (node, parts, filter) => {
     }
 }
 
+// Parts for a point, resolved against the document's *filtered* structure.
+// Walking down from the root (rather than up from the node) keeps transparent
+// wrappers transparent: their children appear directly in the parent's indexed
+// children, so a position inside a skipped wrapper still lands on the right
+// element and character offset instead of collapsing to the start of the run.
 const nodeToParts = (node, offset, filter) => {
-    const { parentNode, id } = node
-    const indexed = indexChildNodes(parentNode, filter)
-    const index = indexed.findIndex(x =>
-        Array.isArray(x) ? x.some(x => x === node) : x === node)
-    // adjust offset as if merging the text nodes in the chunk
-    const chunk = indexed[index]
-    if (Array.isArray(chunk)) {
-        let sum = 0
-        for (const x of chunk) {
-            if (x === node) {
-                sum += offset
+    const parts = []
+    let current = node.ownerDocument?.documentElement
+    if (!current) return parts
+    while (current) {
+        const indexed = indexChildNodes(current, filter)
+        let next = null
+        for (const [index, entry] of indexed.entries()) {
+            if (Array.isArray(entry)) {
+                if (!entry.some(x => x === node)) continue
+                // Adjust the offset as if merging the text nodes in the chunk.
+                let sum = 0
+                for (const x of entry) {
+                    if (x === node) {
+                        sum += offset ?? 0
+                        break
+                    } else sum += x.nodeValue.length
+                }
+                parts.push({ index, offset: sum })
+                return parts
+            }
+            if (entry === node) {
+                // A lone text node between elements is not wrapped in a chunk.
+                parts.push(isTextNode(entry)
+                    ? { index, offset: offset ?? 0 }
+                    : { id: entry.id, index })
+                return parts
+            }
+            if (entry?.contains?.(node)) {
+                parts.push({ id: entry.id, index })
+                next = entry
                 break
-            } else sum += x.nodeValue.length
+            }
         }
-        offset = sum
+        current = next
     }
-    const part = { id, index, offset }
-    return (parentNode !== node.ownerDocument.documentElement
-        ? nodeToParts(parentNode, null, filter).concat(part) : [part])
-        // remove ignored nodes
-        .filter(x => x.index !== -1)
+    return parts
 }
 
 export const fromRange = (range, filter) => {

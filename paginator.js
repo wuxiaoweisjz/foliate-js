@@ -1,6 +1,10 @@
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const LOAD_EVENT_WAIT_TIMEOUT_MS = 5000
 const PREPARE_RELOCATE_WAIT_TIMEOUT_MS = 200
+// A swipe has already moved the pages under the user's finger. Waiting the
+// full navigation budget leaves that drag parked between two pages, so swipes
+// get only a couple of frames to paint highlights before settling.
+const SNAP_PREPARE_RELOCATE_WAIT_TIMEOUT_MS = 64
 const SECTION_LOAD_TIMEOUT_MS = 5000
 const IFRAME_LOAD_TIMEOUT_MS = 10000
 
@@ -50,7 +54,8 @@ const dispatchExtendableLoadEvent = async (target, detail) => {
     }
 }
 
-const dispatchExtendablePrepareRelocateEvent = (target, detail, controller) => {
+const dispatchExtendablePrepareRelocateEvent = (
+    target, detail, controller, timeoutMs = PREPARE_RELOCATE_WAIT_TIMEOUT_MS) => {
     const pending = []
     let accepting = true
     const extendedDetail = {
@@ -94,8 +99,7 @@ const dispatchExtendablePrepareRelocateEvent = (target, detail, controller) => {
             controller.signal.removeEventListener('abort', onAbort)
         readyResolve(value)
     }
-    timeout = setTimeout(() => resolveReady(
-        false, true), PREPARE_RELOCATE_WAIT_TIMEOUT_MS)
+    timeout = setTimeout(() => resolveReady(false, true), timeoutMs)
     controller.signal.addEventListener('abort', onAbort, { once: true })
     void all.then(
         () => {
@@ -1926,7 +1930,7 @@ export class Paginator extends HTMLElement {
         }
         // Out of range — skip animation, go straight to adjacent section
         if (dir) return doGoTo()
-        this.#scrollToPage(page, 'snap')
+        return this.#scrollToPage(page, 'snap')
     }
     #onTouchStart(e) {
         const touch = e.changedTouches[0]
@@ -2311,7 +2315,11 @@ export class Paginator extends HTMLElement {
             const start = Math.abs(offset)
             const contents = this.#getContentsForRenderedWindow(start, start + this.size)
             const preparedContents = snapshotPreparedContents(contents)
-            const gate = dispatchExtendablePrepareRelocateEvent(this, { contents }, controller)
+            const gate = dispatchExtendablePrepareRelocateEvent(
+                this, { contents }, controller,
+                reason === 'snap'
+                    ? SNAP_PREPARE_RELOCATE_WAIT_TIMEOUT_MS
+                    : PREPARE_RELOCATE_WAIT_TIMEOUT_MS)
             const commit = ready => {
                 if (this.#prepareRelocateController === controller) {
                     this.#preparingRelocation = false
@@ -2321,6 +2329,14 @@ export class Paginator extends HTMLElement {
                     || navigationGeneration !== this.#navigationGeneration
                     || relocationGeneration !== this.#relocationGeneration) return
                 if (ready === false) {
+                    // The gesture already exposed half of the target page.
+                    // Settle the swipe without waiting for highlighting; the
+                    // pending task keeps painting the same contents in place.
+                    if (reason === 'snap') {
+                        beforeCommit?.()
+                        return this.#scrollTo(offset, reason, smooth,
+                            preparedContents, primaryIndex)
+                    }
                     // Keep the controller alive so a cold highlight task can
                     // finish without being fenced. Once it settles, retry
                     // from the still-current navigation generation; the cache
@@ -2807,7 +2823,10 @@ export class Paginator extends HTMLElement {
                 index, targetView, resolvedAnchor, targetDirection, targetLayout)
             const preparedContents = snapshotPreparedContents(contents)
             const gate = dispatchExtendablePrepareRelocateEvent(
-                this, { contents }, controller)
+                this, { contents }, controller,
+                reason === 'snap'
+                    ? SNAP_PREPARE_RELOCATE_WAIT_TIMEOUT_MS
+                    : PREPARE_RELOCATE_WAIT_TIMEOUT_MS)
             const finish = ready => {
                 if (this.#prepareRelocateController === controller)
                     this.#preparingRelocation = false
@@ -2818,6 +2837,12 @@ export class Paginator extends HTMLElement {
                     return false
                 }
                 if (ready === false) {
+                    if (reason === 'snap') {
+                        // The swipe is already visually in flight. Commit the
+                        // target page now and let its highlights finish in the
+                        // background instead of parking on the half-turn.
+                        return commitTarget(preparedContents)
+                    }
                     if (!isPreparedDirectNavigation) this.#stabilizing = false
                     const retryWhenSettled = gate.settled.then(success => {
                         if (!isCurrent()

@@ -17,6 +17,10 @@ const renderGenerations = new WeakMap()
 const CONTENT_BOX_PADDING = 28
 const MIN_CONTENT_CHARS = 80
 const MAX_CONTENT_AREA_RATIO = 0.88
+const MIN_IMAGE_CONTENT_AREA_RATIO = 0.1
+const OCR_TARGET_WIDTH = 1600
+const OCR_MAX_SCALE = 6
+const OCR_MIN_SCALE = 1
 const HEADER_REGION_RATIO = 0.08
 const FOOTER_REGION_RATIO = 0.80
 const MIN_FOOTER_GAP = 28
@@ -74,6 +78,195 @@ export const getPDFTextContentBox = (viewport, textContent, padding = CONTENT_BO
     const height = bottom - y
     if (width <= 0 || height <= 0) return null
     return { x, y, width, height }
+}
+
+const multiplyMatrix = (a, b) => [
+    a[0] * b[0] + a[2] * b[1],
+    a[1] * b[0] + a[3] * b[1],
+    a[0] * b[2] + a[2] * b[3],
+    a[1] * b[2] + a[3] * b[3],
+    a[0] * b[4] + a[2] * b[5] + a[4],
+    a[1] * b[4] + a[3] * b[5] + a[5],
+]
+
+const transformPoint = (matrix, x, y) => [
+    matrix[0] * x + matrix[2] * y + matrix[4],
+    matrix[1] * x + matrix[3] * y + matrix[5],
+]
+
+const IMAGE_PAINT_OPS = new Set([
+    'paintImageXObject',
+    'paintJpegXObject',
+    'paintInlineImageXObject',
+])
+
+/**
+ * Union the painted bounds of every image in a page's operator list. The
+ * bounds are returned in page space (top-left origin), matching `viewport`.
+ * Form XObjects and repeated images are tracked through the graphics state so
+ * images nested inside templates are included.
+ */
+export const getPDFImagePaintBox = (operatorList, viewport) => {
+    const OPS = pdfjsLib.OPS ?? {}
+    const imageOps = new Set(
+        [...IMAGE_PAINT_OPS, 'paintImageXObjectRepeat']
+            .map(name => OPS[name])
+            .filter(value => Number.isInteger(value)),
+    )
+    if (imageOps.size === 0) return null
+
+    let ctm = [1, 0, 0, 1, 0, 0]
+    const stack = []
+    let left = Infinity
+    let top = Infinity
+    let right = -Infinity
+    let bottom = -Infinity
+
+    const includeImage = (matrix) => {
+        for (const [x, y] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+            const [px, py] = transformPoint(matrix, x, y)
+            const [sx, sy] = transformPoint(viewport.transform, px, py)
+            left = Math.min(left, sx)
+            right = Math.max(right, sx)
+            top = Math.min(top, sy)
+            bottom = Math.max(bottom, sy)
+        }
+    }
+
+    const { fnArray = [], argsArray = [] } = operatorList ?? {}
+    for (let index = 0; index < fnArray.length; index += 1) {
+        const fn = fnArray[index]
+        const args = argsArray[index]
+        if (fn === OPS.save) {
+            stack.push(ctm.slice())
+        } else if (fn === OPS.restore) {
+            ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0]
+        } else if (fn === OPS.transform) {
+            ctm = multiplyMatrix(ctm, args)
+        } else if (fn === OPS.paintFormXObjectBegin) {
+            if (Array.isArray(args?.[0])) ctm = multiplyMatrix(ctm, args[0])
+            stack.push(ctm.slice())
+        } else if (fn === OPS.paintFormXObjectEnd) {
+            ctm = stack.pop() ?? ctm
+        } else if (fn === OPS.paintImageXObjectRepeat) {
+            const [scaleX, scaleY, positions] = args ?? []
+            for (let i = 0; i < (positions?.length ?? 0); i += 2) {
+                includeImage(multiplyMatrix(ctm, [
+                    scaleX, 0, 0, scaleY, positions[i], positions[i + 1],
+                ]))
+            }
+        } else if (imageOps.has(fn)) {
+            includeImage(ctm)
+        }
+    }
+
+    if (!Number.isFinite(left) || !Number.isFinite(top)) return null
+    const width = right - left
+    const height = bottom - top
+    if (width <= 0 || height <= 0) return null
+    return { left, top, width, height }
+}
+
+export const getPDFImageContentBox = (operatorList, viewport, padding = CONTENT_BOX_PADDING) => {
+    const bounds = getPDFImagePaintBox(operatorList, viewport)
+    if (!bounds) return null
+    const pageArea = viewport.width * viewport.height
+    const contentArea = bounds.width * bounds.height
+    if (contentArea / pageArea < MIN_IMAGE_CONTENT_AREA_RATIO) return null
+    if (contentArea / pageArea > MAX_CONTENT_AREA_RATIO) return null
+
+    const x = Math.max(0, bounds.left - padding)
+    const y = Math.max(0, bounds.top - padding)
+    const right = Math.min(viewport.width, bounds.left + bounds.width + padding)
+    const bottom = Math.min(viewport.height, bounds.top + bounds.height + padding)
+    const width = right - x
+    const height = bottom - y
+    if (width <= 0 || height <= 0) return null
+    return { x, y, width, height }
+}
+
+const resolvePDFContentBox = async (page, viewport, textContent) => {
+    const textBox = getPDFTextContentBox(viewport, textContent)
+    if (textBox) return textBox
+    const operatorList = await page.getOperatorList()
+    return getPDFImageContentBox(operatorList, viewport)
+}
+
+const getPDFPageTextLength = textContent =>
+    (textContent?.items ?? []).reduce((total, item) => total + (item?.str?.trim().length ?? 0), 0)
+
+/**
+ * Probe a few pages to distinguish a text PDF from a scanned/comic PDF.
+ * Comic pages may have a full-bleed cover followed by letterboxed art, so
+ * checking only page one is not enough.
+ */
+const detectImageOnlyPDF = async (pdf, firstPageText) => {
+    const probeCount = Math.min(pdf.numPages, 3)
+    if (getPDFPageTextLength(firstPageText) > 0) return false
+    for (let pageNumber = 1; pageNumber <= probeCount; pageNumber += 1) {
+        if (pageNumber === 1) continue
+        const page = await pdf.getPage(pageNumber)
+        const textContent = await page.getTextContent()
+        if (getPDFPageTextLength(textContent) > 0) return false
+    }
+    return true
+}
+
+/**
+ * Render a high-resolution crop of the page for OCR. Only pages without a
+ * text layer are worth OCR-ing, so the caller can treat a non-empty text
+ * layer as authoritative and skip this path.
+ */
+const renderPDFOcrSource = async (page, contentBox) => {
+    const viewport = page.getViewport({ scale: 1 })
+    const box = contentBox ?? {
+        x: 0,
+        y: 0,
+        width: viewport.width,
+        height: viewport.height,
+    }
+    const scale = Math.min(
+        OCR_MAX_SCALE,
+        Math.max(OCR_MIN_SCALE, OCR_TARGET_WIDTH / Math.max(1, box.width)),
+    )
+    const renderViewport = page.getViewport({ scale })
+    const pageCanvas = document.createElement('canvas')
+    pageCanvas.width = Math.ceil(renderViewport.width)
+    pageCanvas.height = Math.ceil(renderViewport.height)
+    const pageContext = pageCanvas.getContext('2d')
+    if (!pageContext) return null
+    const renderTask = page.render({ canvasContext: pageContext, viewport: renderViewport })
+    await renderTask.promise
+
+    const sx = Math.max(0, Math.floor(box.x * scale))
+    const sy = Math.max(0, Math.floor(box.y * scale))
+    const sw = Math.min(pageCanvas.width - sx, Math.ceil(box.width * scale))
+    const sh = Math.min(pageCanvas.height - sy, Math.ceil(box.height * scale))
+    if (sw <= 0 || sh <= 0) {
+        pageCanvas.width = 0
+        pageCanvas.height = 0
+        return null
+    }
+
+    const cropCanvas = document.createElement('canvas')
+    cropCanvas.width = sw
+    cropCanvas.height = sh
+    const cropContext = cropCanvas.getContext('2d')
+    if (!cropContext) {
+        pageCanvas.width = 0
+        pageCanvas.height = 0
+        return null
+    }
+    cropContext.drawImage(pageCanvas, sx, sy, sw, sh, 0, 0, sw, sh)
+    pageCanvas.width = 0
+    pageCanvas.height = 0
+    return {
+        canvas: cropCanvas,
+        scale,
+        box,
+        pageWidth: viewport.width,
+        pageHeight: viewport.height,
+    }
 }
 
 const getMainContentBoxes = (viewport, boxes) => {
@@ -364,7 +557,7 @@ const render = async (page, doc, zoom, pageColors, contentBox) => {
     }
     canvasElement.replaceChildren(doc.adoptNode(canvas))
 
-    void (async () => {
+    const textLayerRendered = (async () => {
         try {
             // Clear text layer before re-rendering to prevent DOM accumulation
             const container = doc.querySelector('.textLayer')
@@ -427,6 +620,7 @@ const render = async (page, doc, zoom, pageColors, contentBox) => {
             })
         } catch {}
     })()
+    return textLayerRendered
 }
 
 const renderPage = async (page, getImageBlob, fitContent = false) => {
@@ -453,7 +647,11 @@ const renderPage = async (page, getImageBlob, fitContent = false) => {
         annotationLayerBuilderCSS = await fetchText(pdfjsPath('annotation_layer_builder.css'))
     }
     const textContent = fitContent ? await page.getTextContent() : null
-    const contentBox = fitContent ? getPDFTextContentBox(viewport, textContent) : null
+    // Image-only pages (comics, scanned books) have no text box. Crop to the
+    // painted image instead of scaling the full page sheet.
+    const contentBox = fitContent
+        ? await resolvePDFContentBox(page, viewport, textContent)
+        : null
     const layoutViewport = contentBox ?? {
         x: 0,
         y: 0,
@@ -465,6 +663,9 @@ const renderPage = async (page, getImageBlob, fitContent = false) => {
         <html lang="en">
         <meta charset="utf-8">
         <meta name="viewport" content="width=${layoutViewport.width}, height=${layoutViewport.height}">
+        <meta name="readia-fit-content" content="${fitContent ? '1' : '0'}">
+        <meta name="readia-content-box" content="${layoutViewport.x},${layoutViewport.y},${layoutViewport.width},${layoutViewport.height}">
+        <meta name="readia-page-size" content="${viewport.width},${viewport.height}">
         <style>
         html, body {
             margin: 0;
@@ -472,6 +673,8 @@ const renderPage = async (page, getImageBlob, fitContent = false) => {
             overflow: hidden;
         }
         #canvas, .textLayer, .annotationLayer { position: absolute; }
+        /* OCR text must remain selectable and tappable like real PDF text. */
+        #canvas canvas { pointer-events: none; }
         ${textLayerBuilderCSS}
         ${annotationLayerBuilderCSS}
         </style>
@@ -660,10 +863,12 @@ export const makePDF = async file => {
     // Get viewport dimensions from first page for fixed-layout rendering
     const firstPage = await pdf.getPage(1)
     const firstViewport = firstPage.getViewport({ scale: 1 })
+    const firstPageText = await firstPage.getTextContent()
     const book = { rendition: {
         layout: 'pre-paginated',
         viewport: { width: firstViewport.width, height: firstViewport.height },
     } }
+    book.isImageOnly = await detectImageOnlyPDF(pdf, firstPageText)
 
     const { metadata, info } = await pdf.getMetadata() ?? {}
     // TODO: for better results, parse `metadata.getRaw()`
@@ -711,6 +916,21 @@ export const makePDF = async file => {
     }
     book.sections = Array.from({ length: pdf.numPages }).map((_, i) => ({
         id: i,
+        /**
+         * Render an OCR source image only when the page has no text layer.
+         * The returned canvas is cropped to the comic/page content box and
+         * remains owned by the PDF document, so callers must OCR it before
+         * the next render reuses that page.
+         */
+        loadOcrSource: async () => {
+            const page = await getPage(i)
+            const viewport = page.getViewport({ scale: 1 })
+            const textContent = await page.getTextContent()
+            const textLength = getPDFPageTextLength(textContent)
+            if (textLength > 0) return null
+            const contentBox = await resolvePDFContentBox(page, viewport, textContent)
+            return await renderPDFOcrSource(page, contentBox)
+        },
         load: async () => {
             const cacheKey = `${i}:${book.pdfReflow ? 'reflow' : 'fixed'}:${book.pdfContentFit ? 'fit' : 'page'}`
             const cached = cache.get(cacheKey)

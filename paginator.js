@@ -129,7 +129,19 @@ const debounce = (f, wait, immediate) => {
 }
 
 const MAX_ANIMATED_PAGE_SPAN = 32
+// A native selection that appears after the long-press delay, before the
+// finger has travelled this far, belongs to a phrase drag. A selection painted
+// during an early or already-moving swipe must not cancel the page turn.
+// Keep in sync with the reader's long-press threshold so the paginator and
+// the selection popup classify the same gesture the same way.
+const LONG_PRESS_SELECTION_DELAY = 500
+const SELECTION_MOVE_THRESHOLD = 12
 
+// Transforming every child of the container is only cheap while the rendered
+// chapter stays within a bounded number of pages. Long chapters are far wider
+// than that limit, so they used to fall back to an instant jump. Native smooth
+// scrolling lets the browser animate the scroll container instead, which keeps
+// the slide effect without rasterising an enormous layer.
 const canAnimateScroll = (element, scrollProp) => {
     const horizontal = scrollProp === 'scrollLeft'
     const viewportSize = horizontal ? element.clientWidth : element.clientHeight
@@ -140,11 +152,105 @@ const canAnimateScroll = (element, scrollProp) => {
     })
 }
 
+const canUseNativeScrollAnimation = element => {
+    return !!element.clientWidth && !!element.clientHeight
+}
+
+// A page turn should read as a sheet of paper sliding over the page beneath
+// it. The seam band is lighter than a full page and its shadow sits on the
+// outgoing page: to the left of the boundary for a forward turn, to the right
+// for a backward one. The specular crease rides the boundary itself.
+const placeTurnSeam = (shade, horizontal, seam, forward) => {
+    // Forward turns place the band's trailing edge on the seam.
+    const offset = forward ? `calc(${seam}px - 100%)` : `${seam}px`
+    const axis = horizontal ? 'translateX' : 'translateY'
+    shade.style.transform = `${axis}(${offset})`
+}
+
+// Distance of the page boundary from the viewport's leading edge, for a turn
+// `progress` of the way through. A forward turn sweeps the boundary from the
+// trailing edge to the leading one, a backward turn the other way round.
+const pageTurnSeamAt = (forward, progress, viewportSize) =>
+    forward ? viewportSize * (1 - progress) : viewportSize * progress
+
+// Native smooth scrolling is not guaranteed in every Android WebView. Animate
+// the scroll offset frame by frame instead: moving an already-rendered iframe
+// is cheap even when the chapter is far wider than the transform budget, so
+// every platform gets the same slide and the same bounded duration.
+const animateNativeScroll = (element, scrollProp, startValue, endValue, signal,
+    shade = null) =>
+    new Promise(resolve => {
+        if (signal?.aborted) return resolve(false)
+        if (document.hidden) {
+            element[scrollProp] = endValue
+            return resolve(true)
+        }
+
+        const horizontal = scrollProp === 'scrollLeft'
+        const maxDuration = 320
+        const startedAt = performance.now()
+        const distance = endValue - startValue
+        const forward = distance > 0
+        const viewportSize = horizontal ? element.clientWidth : element.clientHeight
+        let settled = false
+        let raf = 0
+        let timeout
+
+        if (shade) {
+            shade.dataset.axis = horizontal ? 'x' : 'y'
+            shade.dataset.dir = forward ? '-1' : '1'
+            shade.style.setProperty('transition', 'none')
+            shade.style.setProperty('opacity', '1')
+            // The crease starts at the edge the incoming page enters from.
+            placeTurnSeam(shade, horizontal,
+                pageTurnSeamAt(forward, 0, viewportSize), forward)
+        }
+
+        const finish = commit => {
+            if (settled) return
+            settled = true
+            cancelAnimationFrame(raf)
+            clearTimeout(timeout)
+            signal?.removeEventListener('abort', onAbort)
+            if (commit) {
+                element[scrollProp] = endValue
+            }
+            if (shade) {
+                shade.style.setProperty('transition', 'opacity 140ms ease-out')
+                shade.style.setProperty('opacity', '0')
+            }
+            resolve(commit)
+        }
+        const onAbort = () => finish(false)
+        signal?.addEventListener('abort', onAbort, { once: true })
+
+        const step = now => {
+            if (settled) return
+            const progress = Math.min(1, (now - startedAt) / maxDuration)
+            // A paper turn accelerates gently and settles at the end, so the
+            // crease decelerates with the content instead of racing ahead.
+            const eased = 1 - Math.pow(1 - progress, 3)
+            element[scrollProp] = startValue + distance * eased
+            if (shade) {
+                placeTurnSeam(shade, horizontal,
+                    pageTurnSeamAt(forward, eased, viewportSize), forward)
+                // The shadow deepens as the sheet lifts and dissolves as it
+                // lands, so the seam never winks out in a single frame.
+                shade.style.opacity = `${1 - Math.pow(progress, 2)}`
+            }
+            if (progress >= 1) return finish(true)
+            raf = requestAnimationFrame(step)
+        }
+
+        raf = requestAnimationFrame(step)
+        timeout = setTimeout(() => finish(true), maxDuration + 100)
+    })
+
 // Transforms ALL children of the container so multi-view layouts
 // animate as a unified whole. Extra elements (e.g. background) are
 // also transformed so they slide in sync with the content.
 const animateScroll = (element, scrollProp, startValue, endValue, duration,
-    extraElements = [], signal) => new Promise(resolve => {
+    extraElements = [], signal, shade = null) => new Promise(resolve => {
     if (signal?.aborted) return resolve(false)
     if (document.hidden) {
         element[scrollProp] = endValue
@@ -161,12 +267,24 @@ const animateScroll = (element, scrollProp, startValue, endValue, duration,
     const isHorizontal = scrollProp === 'scrollLeft'
     const delta = endValue - startValue
     const transformProp = isHorizontal ? 'translateX' : 'translateY'
+    const viewportSize = isHorizontal ? element.clientWidth : element.clientHeight
+    const seamTransition = `transform ${duration}ms cubic-bezier(0.25, 0.46, 0.45, 0.94)`
 
     // Prepare all elements for animation
     for (const el of allElements) {
         el.style.willChange = 'transform'
         el.style.transform = `${transformProp}(0px)`
         el.style.transition = 'none'
+    }
+    if (shade) {
+        shade.dataset.axis = isHorizontal ? 'x' : 'y'
+        // Content slides left for a forward turn, so the crease rides the
+        // incoming page's left edge and vice versa.
+        shade.dataset.dir = delta > 0 ? '-1' : '1'
+        shade.style.setProperty('transition', 'none')
+        shade.style.setProperty('opacity', '1')
+        placeTurnSeam(shade, isHorizontal,
+            pageTurnSeamAt(delta > 0, 0, viewportSize), delta > 0)
     }
 
     // Force reflow to apply initial state
@@ -176,6 +294,14 @@ const animateScroll = (element, scrollProp, startValue, endValue, duration,
     for (const el of allElements) {
         el.style.transition = `transform ${duration}ms cubic-bezier(0.25, 0.46, 0.45, 0.94)`
         el.style.transform = `${transformProp}(${-delta}px)`
+    }
+    if (shade) {
+        shade.style.setProperty('transition', seamTransition)
+        placeTurnSeam(shade, isHorizontal,
+            pageTurnSeamAt(delta > 0, 1, viewportSize), delta > 0)
+        // Keep the seam visible for the whole turn: cleanup() fades it out
+        // once the page lands. Clearing it here hid the crease on the very
+        // first frame, so every transform-animated turn looked like a jump.
     }
 
     const first = children[0]
@@ -192,6 +318,10 @@ const animateScroll = (element, scrollProp, startValue, endValue, duration,
             el.style.willChange = ''
             el.style.transform = ''
             el.style.transition = ''
+        }
+        if (shade) {
+            shade.style.setProperty('transition', 'opacity 140ms ease-out')
+            shade.style.setProperty('opacity', '0')
         }
 
         const committed = commit && !signal?.aborted
@@ -1089,6 +1219,7 @@ export class Paginator extends HTMLElement {
     #observer = new ResizeObserver(() => this.render())
     #top
     #background
+    #turnShade
     #container
     #header
     #footer
@@ -1197,6 +1328,59 @@ export class Paginator extends HTMLElement {
             grid-column: 1 / -1;
             grid-row: 1 / -1;
         }
+        #turn-shade {
+            grid-column: 2 / 5;
+            grid-row: 1 / -1;
+            justify-self: start;
+            width: 56px;
+            height: 100%;
+            pointer-events: none;
+            opacity: 0;
+            z-index: 1;
+            will-change: transform, opacity;
+            transform: translateX(0);
+            /* A backward turn enters from the leading edge, so its shadow is
+               darkest on that side and fades onto the outgoing page. */
+            background: linear-gradient(90deg,
+                rgba(0,0,0,.22), rgba(0,0,0,.07) 58%, rgba(0,0,0,0));
+        }
+        #turn-shade[data-axis="x"][data-dir="-1"] {
+            background: linear-gradient(270deg,
+                rgba(0,0,0,.22), rgba(0,0,0,.07) 58%, rgba(0,0,0,0));
+        }
+        #turn-shade[data-axis="y"] {
+            justify-self: stretch;
+            width: 100%;
+            height: 56px;
+            transform: translateY(0);
+            background: linear-gradient(180deg,
+                rgba(0,0,0,.22), rgba(0,0,0,.07) 58%, rgba(0,0,0,0));
+        }
+        #turn-shade[data-axis="y"][data-dir="-1"] {
+            background: linear-gradient(0deg,
+                rgba(0,0,0,.22), rgba(0,0,0,.07) 58%, rgba(0,0,0,0));
+        }
+        /* The lifted edge itself catches the light: a thin bright crease on the
+           shadowed side and a soft penumbra where it meets the page below. */
+        #turn-shade::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(90deg,
+                rgba(255,255,255,.6), rgba(255,255,255,.12) 3px, rgba(255,255,255,0) 10px);
+        }
+        #turn-shade[data-dir="-1"]::before {
+            background: linear-gradient(270deg,
+                rgba(255,255,255,.6), rgba(255,255,255,.12) 3px, rgba(255,255,255,0) 10px);
+        }
+        #turn-shade[data-axis="y"]::before {
+            background: linear-gradient(180deg,
+                rgba(255,255,255,.6), rgba(255,255,255,.12) 3px, rgba(255,255,255,0) 10px);
+        }
+        #turn-shade[data-axis="y"][data-dir="-1"]::before {
+            background: linear-gradient(0deg,
+                rgba(255,255,255,.6), rgba(255,255,255,.12) 3px, rgba(255,255,255,0) 10px);
+        }
         #container {
             grid-column: 2 / 5;
             grid-row: 1 / -1;
@@ -1252,6 +1436,7 @@ export class Paginator extends HTMLElement {
         </style>
         <div id="top">
             <div id="background" part="filter"></div>
+            <div id="turn-shade" part="turn-shade"></div>
             <div id="header"></div>
             <div id="container" part="container"></div>
             <div id="footer"></div>
@@ -1260,6 +1445,7 @@ export class Paginator extends HTMLElement {
 
         this.#top = this.#root.getElementById('top')
         this.#background = this.#root.getElementById('background')
+        this.#turnShade = this.#root.getElementById('turn-shade')
         this.#container = this.#root.getElementById('container')
         this.#header = this.#root.getElementById('header')
         this.#footer = this.#root.getElementById('footer')
@@ -1305,7 +1491,8 @@ export class Paginator extends HTMLElement {
         this.#container.addEventListener('scroll', () => {
             if (!this.#isAnimating) this.dispatchEvent(new Event('scroll'))
             // Preload forward when fewer than minPages ahead
-            if (!this.noPreload && !this.noContinuousScroll && !this.#filling && !this.#stabilizing) {
+            if (!this.#isAnimating && !this.noPreload && !this.noContinuousScroll
+                && !this.#filling && !this.#stabilizing) {
                 const minPages = 5
                 const pagesAhead = this.size > 0
                     ? Math.floor((this.#renderedViewSize - this.#renderedEnd) / this.size)
@@ -1937,6 +2124,9 @@ export class Paginator extends HTMLElement {
         this.#touchState = {
             x: touch?.screenX, y: touch?.screenY,
             t: e.timeStamp,
+            startedAt: e.timeStamp,
+            selectionSeenAt: null,
+            selectionTravel: 0,
             vx: 0, xy: 0,
             dx: 0, dy: 0,
             dt: 0,
@@ -1961,16 +2151,27 @@ export class Paginator extends HTMLElement {
             if (this.#touchScrolled) e.preventDefault()
             return
         }
+        const touch = e.changedTouches[0]
+        const isStylus = touch.touchType === 'stylus'
+        const x = touch.screenX, y = touch.screenY
         const doc = this.#primaryView?.document
         const selection = doc?.getSelection()
         if (selection && selection.rangeCount > 0 && !selection.isCollapsed) {
-            return
+            if (state.selectionSeenAt == null) {
+                state.selectionSeenAt = e.timeStamp
+                state.selectionTravel = Math.hypot(state.dx, state.dy)
+            }
+            // Rested long enough for the native long press to select a word,
+            // before the finger moved: this is a phrase drag, not a page
+            // swipe. Early selections and selections painted mid-swipe are
+            // transient artifacts of a slow page swipe.
+            const selectedAfterHold =
+                state.selectionSeenAt - state.startedAt >= LONG_PRESS_SELECTION_DELAY
+            const selectedBeforeTravel = state.selectionTravel < SELECTION_MOVE_THRESHOLD
+            if (selectedAfterHold && selectedBeforeTravel) return
         }
-        const touch = e.changedTouches[0]
-        const isStylus = touch.touchType === 'stylus'
         if (!isStylus) e.preventDefault()
         if (this.#scrollLocked) return
-        const x = touch.screenX, y = touch.screenY
         const dx = state.x - x, dy = state.y - y
         const dt = e.timeStamp - state.t
         state.x = x
@@ -2086,10 +2287,10 @@ export class Paginator extends HTMLElement {
         }
         // FIXME: vertical-rl only, not -lr
         if (this.scrolled && this.#vertical) offset = -offset
-        if ((reason === 'snap' || smooth)
+        const shouldAnimate = (reason === 'snap' || smooth)
             && this.hasAttribute('animated')
             && !this.hasAttribute('eink')
-            && canAnimateScroll(this.#container, this.scrollProp)) {
+        if (shouldAnimate && canAnimateScroll(this.#container, this.scrollProp)) {
             const startPosition = this.containerPosition
             // Pre-set background for the destination so it's already
             // correct when the slide animation reveals the new page
@@ -2106,6 +2307,36 @@ export class Paginator extends HTMLElement {
                 300,
                 [],
                 controller.signal,
+                this.#turnShade,
+            ).then(committed => {
+                if (this.#scrollAnimationController === controller)
+                    this.#scrollAnimationController = null
+                if (scrollAnimationGeneration !== this.#scrollAnimationGeneration) return
+                this.#isAnimating = false
+                if (!committed) return false
+                this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                this.#afterScroll(reason, preparedContents, primaryIndex)
+                return true
+            })
+        } else if (shouldAnimate && !this.scrolled
+            && canUseNativeScrollAnimation(this.#container)) {
+            // Long chapters exceed the transform budget, but the page turn
+            // should still slide instead of teleporting. Animate the scroll
+            // offset natively; this path owns the container position, so the
+            // shade is anchored to the destination page and fades as it
+            // arrives rather than being drawn by the transform loop.
+            const startPosition = this.containerPosition
+            this.#replaceBackground(offset)
+            const controller = new AbortController()
+            this.#scrollAnimationController = controller
+            this.#isAnimating = true
+            return animateNativeScroll(
+                this.#container,
+                this.scrollProp,
+                startPosition,
+                offset,
+                controller.signal,
+                this.#turnShade,
             ).then(committed => {
                 if (this.#scrollAnimationController === controller)
                     this.#scrollAnimationController = null

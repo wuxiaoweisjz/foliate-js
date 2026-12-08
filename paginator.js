@@ -128,27 +128,74 @@ const debounce = (f, wait, immediate) => {
     }
 }
 
-const MAX_ANIMATED_PAGE_SPAN = 32
-// Keep the turn short: a long slide reads as lag on a page that has already
-// settled under the finger, and leaves the old page visible long enough to
-// look like a ghost.
-const PAGE_TURN_ANIMATION_MS = 180
-const PAGE_TURN_EASING = 'cubic-bezier(0.22, 0.61, 0.36, 1)'
+// Match upstream Readest so page turns feel the same in both readers: one
+// gentle 300ms ease-out slide, and the same rAF fallback for oversized
+// chapters instead of an instant jump.
+const PAGE_TURN_ANIMATION_MS = 300
+const PAGE_TURN_EASING = 'cubic-bezier(0.25, 0.46, 0.45, 0.94)'
 
-// Transforming every child of the container is only cheap while the rendered
-// chapter stays within a bounded number of pages. Longer chapters commit
-// instantly instead of rasterising an enormous layer or animating the scroll
-// offset frame by frame, which stutters in WebView and strands the view
-// halfway between two pages.
+// A CSS-transform turn composites the whole section as one layer, which blocks
+// the UI once that layer passes the GPU texture limit. Above this rendered
+// size, animate the scroll offset frame by frame instead: it stays incremental
+// and keeps the same motion instead of snapping.
+const RAF_ANIMATE_SCROLL_THRESHOLD = 20000
+
+const easeOutQuad = (x) => 1 - (1 - x) * (1 - x)
+
 const canAnimateScroll = (element, scrollProp) => {
     const horizontal = scrollProp === 'scrollLeft'
     const viewportSize = horizontal ? element.clientWidth : element.clientHeight
-    if (!viewportSize) return false
-    return [...element.children].every(child => {
-        const contentSize = horizontal ? child.offsetWidth : child.offsetHeight
-        return contentSize <= viewportSize * MAX_ANIMATED_PAGE_SPAN
-    })
+    return !!viewportSize
 }
+
+const renderedScrollSpan = (element, scrollProp) =>
+    [...element.children].reduce((total, child) => total +
+        (scrollProp === 'scrollLeft' ? child.offsetWidth : child.offsetHeight), 0)
+
+// Animate the native scroll offset so a chapter too large to composite still
+// turns smoothly. Unlike the transform path this never builds one giant layer,
+// so it cannot freeze the UI while the browser prepares it.
+const animateNativeScroll = (element, scrollProp, startValue, endValue,
+    duration, signal, onFrame = null) => new Promise(resolve => {
+    if (signal?.aborted) return resolve(false)
+    if (document.hidden) {
+        element[scrollProp] = endValue
+        onFrame?.(endValue)
+        return resolve(true)
+    }
+
+    let startedAt = null
+    let raf = 0
+    let settled = false
+    let timeout
+    const finish = commit => {
+        if (settled) return
+        settled = true
+        cancelAnimationFrame(raf)
+        clearTimeout(timeout)
+        signal?.removeEventListener('abort', onAbort)
+        if (commit && !signal?.aborted) {
+            element[scrollProp] = endValue
+            onFrame?.(endValue)
+        }
+        resolve(commit && !signal?.aborted)
+    }
+    const onAbort = () => finish(false)
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const step = now => {
+        if (settled) return
+        startedAt ??= now
+        const progress = Math.min(1, (now - startedAt) / duration)
+        const value = startValue + (endValue - startValue) * easeOutQuad(progress)
+        element[scrollProp] = value
+        onFrame?.(value)
+        if (progress >= 1) return finish(true)
+        raf = requestAnimationFrame(step)
+    }
+    raf = requestAnimationFrame(step)
+    timeout = setTimeout(() => finish(true), duration + 100)
+})
 
 // Transforms ALL children of the container so multi-view layouts
 // animate as a unified whole. Extra elements (e.g. background) are
@@ -205,9 +252,23 @@ const animateScroll = (element, scrollProp, startValue, endValue, duration,
             el.style.transition = ''
         }
 
-        const committed = commit && !signal?.aborted
-        if (committed) element[scrollProp] = endValue
-        resolve(committed)
+        if (!commit || signal?.aborted) return resolve(false)
+
+        element[scrollProp] = endValue
+        const landed = element[scrollProp]
+        // Translating the children shrinks the scrollable overflow by the
+        // animated distance, and WebKit can still report that shrunken extent
+        // when the transforms are cleared in this same task. Re-apply the
+        // target on the next frame, keeping any finger movement meanwhile.
+        if (Math.abs(landed - endValue) > 0.5) {
+            requestAnimationFrame(() => {
+                if (signal?.aborted) return resolve(false)
+                element[scrollProp] = endValue + (element[scrollProp] - landed)
+                resolve(true)
+            })
+            return
+        }
+        resolve(true)
     }
 
     // Listen for transition end on the first child
@@ -1143,6 +1204,10 @@ export class Paginator extends HTMLElement {
     // only publish when the settled page actually differs from this value.
     #lastRelocatedPage = null
     #lastLayout = null // cached layout from the last #beforeRender call
+    // Invariant inputs for repainting per-column backgrounds during a page
+    // turn. Reading them once per animation keeps the per-frame repaint free
+    // of forced style and layout reads.
+    #backgroundAnimContext = null
     // Cache of section index → vertical (boolean). Populated as views
     // are loaded so we can check direction *before* loading a section.
     #directionCache = new Map()
@@ -1570,13 +1635,11 @@ export class Paginator extends HTMLElement {
         if (!this.#directionCache.has(index)) return true
         return this.#directionCache.get(index) === this.#vertical
     }
-    // Update the #background grid so each column shows the correct section's
-    // background. Pass atPosition to pre-compute for a destination scroll
-    // position (e.g. before an animation starts).
-    #replaceBackground(atPosition) {
+    #computeBackgroundContext() {
         const doc = this.#primaryView?.document
-        if (!doc?.documentElement) return
-        if (this.noBackground) return
+        if (!doc?.documentElement) return null
+        if (this.noBackground) return null
+        if (this.scrolled) return null
         const htmlStyle = doc.defaultView.getComputedStyle(doc.documentElement)
         const themeBgColor = htmlStyle.getPropertyValue('--theme-bg-color')
         const overrideColor = htmlStyle.getPropertyValue('--override-color') === 'true'
@@ -1595,6 +1658,18 @@ export class Paginator extends HTMLElement {
             }
             return background
         }
+        const columnCount = this.columnCount
+        const columnSize = this.size / columnCount
+        const views = this.#sortedViews.map(([, view]) => ({
+            size: view.element.getBoundingClientRect()[this.sideProp],
+            contentPages: view.contentPages,
+            bg: resolveBackground(view.docBackground),
+        }))
+        return { fallbackBg, columnCount, columnSize, views }
+    }
+    #paintPaginatedBackground(context, atPosition) {
+        const { fallbackBg, columnCount, columnSize, views } = context
+        const cc = columnCount
 
         // Reset any inline backgrounds left over from a previous mode so the
         // host's texture isn't occluded after toggling.
@@ -1603,10 +1678,68 @@ export class Paginator extends HTMLElement {
             view.element.style.background = ''
         }
 
+        this.#background.innerHTML = ''
+        this.#background.style.display = 'grid'
+        this.#background.style.gridTemplateColumns = `repeat(${cc}, 1fr)`
+
+        const scrollPos = Math.abs(atPosition ?? this.#renderedStart)
+        for (let i = 0; i < cc; i++) {
+            const columnMid = scrollPos + (i + 0.5) * columnSize
+            let bg = fallbackBg
+
+            // Find which view's content area contains this column
+            let offset = 0
+            for (const view of views) {
+                if (columnMid < offset + view.size) {
+                    const contentEnd = offset + view.contentPages * columnSize
+                    if (columnMid >= offset && columnMid < contentEnd) bg = view.bg
+                    break
+                }
+                offset += view.size
+            }
+
+            const col = document.createElement('div')
+            col.style.background = bg
+            col.style.backgroundAttachment = 'initial'
+            col.style.width = '100%'
+            col.style.height = '100%'
+            this.#background.appendChild(col)
+        }
+    }
+    // Update the #background grid so each column shows the correct section's
+    // background. Pass atPosition to pre-compute for a destination scroll
+    // position (e.g. before an animation starts). During an animation the
+    // invariant inputs are snapshotted so the per-frame repaint stays read-free.
+    #replaceBackground(atPosition) {
+        const doc = this.#primaryView?.document
+        if (!doc?.documentElement) return
+        if (this.noBackground) return
+
         if (this.scrolled) {
             // In scrolled mode, set background directly on each view element
             // so it scrolls with the content. The static #background provides
             // the fallback color for margins and gaps between views.
+            const htmlStyle = doc.defaultView.getComputedStyle(doc.documentElement)
+            const themeBgColor = htmlStyle.getPropertyValue('--theme-bg-color')
+            const overrideColor = htmlStyle.getPropertyValue('--override-color') === 'true'
+            const bgTextureId = htmlStyle.getPropertyValue('--bg-texture-id')
+            const isDarkMode = htmlStyle.getPropertyValue('color-scheme') === 'dark'
+            const fallbackBg = themeBgColor || ''
+            const resolveBackground = (background) => {
+                if (!background) return fallbackBg
+                if (themeBgColor) {
+                    const parsed = background.split(/\s(?=(?:url|rgb|hsl|#[0-9a-fA-F]{3,6}))/)
+                    if ((isDarkMode || overrideColor) && (bgTextureId === 'none' || !bgTextureId)) {
+                        parsed[0] = themeBgColor
+                    }
+                    return parsed.join(' ')
+                }
+                return background
+            }
+            this.#background.style.background = ''
+            for (const [, view] of this.#sortedViews) {
+                view.element.style.background = ''
+            }
             const hasTexture = !!bgTextureId && bgTextureId !== 'none'
             this.#background.innerHTML = ''
             this.#background.style.display = ''
@@ -1620,41 +1753,9 @@ export class Paginator extends HTMLElement {
             return
         }
 
-        const cc = this.columnCount
-        const columnSize = this.size / cc
-        const sorted = this.#sortedViews
-
-        this.#background.innerHTML = ''
-        this.#background.style.display = 'grid'
-        this.#background.style.gridTemplateColumns = `repeat(${cc}, 1fr)`
-
-        const scrollPos = atPosition ?? this.#renderedStart
-        for (let i = 0; i < cc; i++) {
-            const columnMid = Math.abs(scrollPos) + (i + 0.5) * columnSize
-            let bg = fallbackBg
-
-            // Find which view's content area contains this column
-            let offset = 0
-            for (const [, view] of sorted) {
-                const viewSize = view.element.getBoundingClientRect()[this.sideProp]
-                if (columnMid < offset + viewSize) {
-                    const contentStart = offset
-                    const contentEnd = contentStart + view.contentPages * columnSize
-                    if (columnMid >= contentStart && columnMid < contentEnd) {
-                        bg = resolveBackground(view.docBackground)
-                    }
-                    break
-                }
-                offset += viewSize
-            }
-
-            const col = document.createElement('div')
-            col.style.background = bg
-            col.style.backgroundAttachment = 'initial'
-            col.style.width = '100%'
-            col.style.height = '100%'
-            this.#background.appendChild(col)
-        }
+        const context = this.#backgroundAnimContext ?? this.#computeBackgroundContext()
+        if (!context) return
+        this.#paintPaginatedBackground(context, atPosition)
     }
     #beforeRender({ vertical, rtl }, { preserveViews = false } = {}) {
         // If writing-mode is about to change, destroy all non-primary
@@ -2099,6 +2200,7 @@ export class Paginator extends HTMLElement {
     async #scrollTo(offset, reason, smooth, preparedContents, primaryIndex) {
         this.#scrollAnimationController?.abort()
         this.#scrollAnimationController = null
+        this.#backgroundAnimContext = null
         const scrollAnimationGeneration = ++this.#scrollAnimationGeneration
         const { size } = this
         if (this.containerPosition === offset) {
@@ -2114,24 +2216,62 @@ export class Paginator extends HTMLElement {
             && !this.hasAttribute('eink')
         if (shouldAnimate && canAnimateScroll(this.#container, this.scrollProp)) {
             const startPosition = this.containerPosition
-            // Pre-set background for the destination so it's already
-            // correct when the slide animation reveals the new page.
-            if (!this.scrolled) this.#replaceBackground(offset)
             const controller = new AbortController()
             this.#scrollAnimationController = controller
             this.#isAnimating = true
-            return animateScroll(
-                this.#container,
-                this.scrollProp,
-                startPosition,
-                offset,
-                PAGE_TURN_ANIMATION_MS,
-                [],
-                controller.signal,
-            ).then(committed => {
+            // Oversized chapters cannot be composited as one layer without
+            // stalling the UI, so animate the scroll offset instead of the
+            // transform. Both paths share the same duration and easing, so the
+            // turn looks identical either way.
+            const oversized =
+                renderedScrollSpan(this.#container, this.scrollProp) > RAF_ANIMATE_SCROLL_THRESHOLD
+            // Snapshot the background inputs once so a per-frame repaint does
+            // not re-read the theme style and every view's geometry.
+            this.#backgroundAnimContext =
+                this.scrolled ? null : this.#computeBackgroundContext()
+            const animation = oversized
+                ? animateNativeScroll(
+                    this.#container,
+                    this.scrollProp,
+                    startPosition,
+                    offset,
+                    PAGE_TURN_ANIMATION_MS,
+                    controller.signal,
+                    () => {
+                        if (!this.scrolled) this.#replaceBackground()
+                    },
+                )
+                : animateScroll(
+                    this.#container,
+                    this.scrollProp,
+                    startPosition,
+                    offset,
+                    PAGE_TURN_ANIMATION_MS,
+                    [],
+                    controller.signal,
+                )
+            // Keep each page's background glued to its content while the views
+            // slide: pre-setting the destination would flash the incoming
+            // colour across the outgoing page. Read only the composited
+            // transform here, never the section's styles.
+            if (!oversized && !this.scrolled) {
+                this.#replaceBackground(startPosition)
+                const child = this.#container.children[0]
+                const syncBackground = () => {
+                    if (this.#scrollAnimationController !== controller) return
+                    const transform = child && getComputedStyle(child).transform
+                    const translated = transform && transform !== 'none'
+                        ? new DOMMatrix(transform)[this.#vertical ? 'm42' : 'm41'] : 0
+                    this.#replaceBackground(startPosition - translated)
+                    requestAnimationFrame(syncBackground)
+                }
+                requestAnimationFrame(syncBackground)
+            }
+            return animation.then(committed => {
                 if (this.#scrollAnimationController === controller)
                     this.#scrollAnimationController = null
                 if (scrollAnimationGeneration !== this.#scrollAnimationGeneration) return
+                this.#backgroundAnimContext = null
                 this.#isAnimating = false
                 if (!committed) return false
                 this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
@@ -2299,6 +2439,7 @@ export class Paginator extends HTMLElement {
         this.#prepareRelocateController = null
         this.#scrollAnimationController?.abort()
         this.#scrollAnimationController = null
+        this.#backgroundAnimContext = null
         this.#preparingRelocation = false
     }
     #scrollToPage(page, reason, smooth, preparedContents, primaryIndex,

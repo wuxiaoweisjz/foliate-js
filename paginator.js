@@ -672,12 +672,17 @@ class View {
             const onLoad = async () => {
                 try {
                     const doc = this.document
+                    // Keep the frame rendered while style elements are
+                    // created and populated. Mutating a <style> element in a
+                    // display:none iframe can leave WebKit using a detached
+                    // ghost sheet, which delays theme changes until a later
+                    // full style recalculation.
+                    this.#iframe.style.display = 'block'
                     await afterLoad?.(doc)
                     if (loadGeneration !== this.#loadGeneration) return finish(false)
 
                     this.#iframe.setAttribute('aria-label', doc.title)
                     // it needs to be visible for Firefox to get computed style
-                    this.#iframe.style.display = 'block'
                     const { vertical, rtl } = getDirection(doc)
                     this.docBackground = getBackground(doc)
                     doc.body.style.background = 'none'

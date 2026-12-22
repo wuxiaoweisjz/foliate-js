@@ -1572,7 +1572,9 @@ export class Paginator extends HTMLElement {
                 // Only the primary view's resize should adjust scroll;
                 // non-primary views (preloaded/adjacent) must not scroll
                 if (this.#filling || this.#stabilizing
-                    || this.#preparingRelocation || this.scrolled) return
+                    || this.#preparingRelocation || this.scrolled
+                    || this.#isAnimating || this.#locked
+                    || this.#hasCurrentDirectNavigation()) return
                 if (this.#primaryIndex === index)
                     this.#scrollToAnchor(this.#anchor)
             },
@@ -2318,7 +2320,7 @@ export class Paginator extends HTMLElement {
                 start, start + this.size)
             const preparedContents = snapshotPreparedContents(contents)
             const gate = dispatchExtendablePrepareRelocateEvent(
-                this, { contents }, controller)
+                this, { contents, reason }, controller)
             const commit = ready => {
                 if (this.#prepareRelocateController === controller)
                     this.#preparingRelocation = false
@@ -2444,6 +2446,10 @@ export class Paginator extends HTMLElement {
     }
     #scrollToPage(page, reason, smooth, preparedContents, primaryIndex,
         prepareRelocation = false, beforeCommit) {
+        // An in-flight page turn owns the anchor until it commits. Internal
+        // re-anchoring (layout/font/highlight changes) must not abort it and
+        // snap the reader back to the previous page.
+        if (this.#isAnimating && reason === 'anchor') return false
         const offset = this.size * (this.#rtl ? -page : page)
         this.#cancelPreparedRelocation()
         // Emit the position before the highlight gate, including section
@@ -2479,7 +2485,7 @@ export class Paginator extends HTMLElement {
             const contents = this.#getContentsForRenderedWindow(start, start + this.size)
             const preparedContents = snapshotPreparedContents(contents)
             const gate = dispatchExtendablePrepareRelocateEvent(
-                this, { contents }, controller,
+                this, { contents, reason }, controller,
                 reason === 'snap'
                     ? SNAP_PREPARE_RELOCATE_WAIT_TIMEOUT_MS
                     : PREPARE_RELOCATE_WAIT_TIMEOUT_MS)
@@ -2986,7 +2992,7 @@ export class Paginator extends HTMLElement {
                 index, targetView, resolvedAnchor, targetDirection, targetLayout)
             const preparedContents = snapshotPreparedContents(contents)
             const gate = dispatchExtendablePrepareRelocateEvent(
-                this, { contents }, controller,
+                this, { contents, reason }, controller,
                 reason === 'snap'
                     ? SNAP_PREPARE_RELOCATE_WAIT_TIMEOUT_MS
                     : PREPARE_RELOCATE_WAIT_TIMEOUT_MS)
@@ -3161,13 +3167,21 @@ export class Paginator extends HTMLElement {
             // Re-anchoring after a direct goTo can otherwise overwrite the
             // requested CFI with the page that happened to be visible when
             // the fill started.
-            if (reanchor && loadedPrevious) this.#scrollToAnchor(this.#anchor)
+            if (reanchor && loadedPrevious
+                && !this.#isAnimating && !this.#locked
+                && !this.#hasCurrentDirectNavigation())
+                this.#scrollToAnchor(this.#anchor)
         } finally {
             this.#filling = false
             // Emit stabilized so post-layout processing (e.g. warichu)
             // runs for newly loaded adjacent sections.
             this.dispatchEvent(new Event('stabilized'))
         }
+    }
+    #hasCurrentDirectNavigation() {
+        return [...this.#directNavigationPromises.values()]
+            .some(({ navigationGeneration }) =>
+                navigationGeneration === this.#navigationGeneration)
     }
     // Trim views whose content is entirely more than 10 pages away
     // from the current viewport. Only removes views AFTER the primary
@@ -3432,9 +3446,7 @@ export class Paginator extends HTMLElement {
             if (this.sections[index]?.linear !== 'no') return index
     }
     async #turnPage(dir, distance) {
-        const hasCurrentDirectNavigation = [...this.#directNavigationPromises.values()]
-            .some(({ navigationGeneration }) =>
-                navigationGeneration === this.#navigationGeneration)
+        const hasCurrentDirectNavigation = this.#hasCurrentDirectNavigation()
         if (this.#locked || this.#disposed || hasCurrentDirectNavigation
             || (this.#primaryView && !this.#primaryView.ready)) return
         const lifecycleGeneration = this.#lifecycleGeneration

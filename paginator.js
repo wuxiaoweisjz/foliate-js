@@ -1615,6 +1615,12 @@ export class Paginator extends HTMLElement {
             else view.element.setAttribute('aria-hidden', 'true')
         }
     }
+    #keepViewPosition(view, previousRect) {
+        const rect = view.element.getBoundingClientRect()
+        const shift = this.#vertical
+            ? rect.top - previousRect.top : rect.left - previousRect.left
+        if (Math.abs(shift) > 0.5) this.containerPosition += shift
+    }
     #destroyView(index) {
         const view = this.#views.get(index)
         if (!view) return
@@ -2045,7 +2051,7 @@ export class Paginator extends HTMLElement {
                     this.#directNavigationPromises.delete(index)
             })
         }
-        // Out of range — skip animation, go straight to adjacent section
+        // Out of range — hand off to the adjacent section page turn
         if (dir) return doGoTo()
         return this.#scrollToPage(page, 'snap')
     }
@@ -2951,22 +2957,44 @@ export class Paginator extends HTMLElement {
             targetLayout = this.#beforeRender(targetDirection, { preserveViews: true })
             const layoutChanged = !layoutsEqual(stagedLayout, targetLayout)
             if (layoutChanged) targetView.render(targetLayout)
+            const canKeepNearbyViews = targetDirection.vertical === previous.vertical
+                && !this.noContinuousScroll
+            const previousView = canKeepNearbyViews
+                && (previous.primaryIndex === this.#adjacentIndex(-1, index)
+                    || previous.primaryIndex === this.#adjacentIndex(1, index))
+                ? this.#views.get(previous.primaryIndex) : null
+            const previousRect = previousView?.ready && !this.scrolled
+                && index < previous.primaryIndex
+                ? previousView.element.getBoundingClientRect() : null
             // The pending view was already rendered with stagedLayout. When
             // it is unchanged, only recompute its extent after highlight DOM
             // insertion; when it changed, render() already expanded it.
             targetView.markReady({ expand: !layoutChanged })
-            const canKeepNearbyViews = targetDirection.vertical === previous.vertical
-                && !this.noContinuousScroll
+            if (previousRect && this.#views.get(previous.primaryIndex) === previousView)
+                this.#keepViewPosition(previousView, previousRect)
+            // Keep only the contiguous run of loaded views around the target.
+            // A kept view two sections away with the section between missing
+            // sits directly against the target in the strip; turning across
+            // that edge would skip the missing section.
+            const keep = new Set([index])
+            if (canKeepNearbyViews) {
+                for (const dir of [-1, 1]) {
+                    let neighbor = this.#adjacentIndex(dir, index)
+                    while (neighbor != null && Math.abs(neighbor - index) <= 2
+                        && this.#views.has(neighbor)) {
+                        keep.add(neighbor)
+                        neighbor = this.#adjacentIndex(dir, neighbor)
+                    }
+                }
+            }
             for (const [viewIndex] of this.#views) {
-                if (viewIndex === index) continue
-                if (canKeepNearbyViews && Math.abs(viewIndex - index) <= 2) continue
-                this.#destroyView(viewIndex)
+                if (!keep.has(viewIndex)) this.#destroyView(viewIndex)
             }
             this.#syncA11y()
             const positioned = await this.#scrollToAnchor(
                 resolvedAnchor,
                 relocationReason,
-                false,
+                relocationReason === 'page' || relocationReason === 'snap',
                 preparedContents,
                 index,
             )
@@ -3066,6 +3094,15 @@ export class Paginator extends HTMLElement {
         try {
             const source = await this.#loadSectionSource(index, lifecycleGeneration)
             if (!source) return
+            const sorted = this.#sortedViews
+            const firstIndex = sorted[0]?.[0]
+            const lastIndex = sorted[sorted.length - 1]?.[0]
+            if (firstIndex == null
+                || (index !== this.#adjacentIndex(-1, firstIndex)
+                    && index !== this.#adjacentIndex(1, lastIndex))) {
+                section.unload?.()
+                return
+            }
             const { src, data } = source
             view = this.#createView(index, true)
             const afterLoad = async doc => {
@@ -3100,7 +3137,13 @@ export class Paginator extends HTMLElement {
                     return
                 }
             }
+            const previousView = this.#locked && !this.scrolled
+                && index < this.#primaryIndex ? this.#primaryView : null
+            const previousRect = previousView?.ready
+                ? previousView.element.getBoundingClientRect() : null
             view.markReady()
+            if (previousRect && this.#views.get(this.#primaryIndex) === previousView)
+                this.#keepViewPosition(previousView, previousRect)
             this.dispatchEvent(new CustomEvent('create-overlayer', {
                 detail: {
                     doc: view.document, index,
@@ -3306,7 +3349,7 @@ export class Paginator extends HTMLElement {
             const positioned = await this.#scrollToAnchor(
                 resolvedAnchor,
                 relocationReason,
-                false,
+                relocationReason === 'page' || relocationReason === 'snap',
                 undefined,
                 index,
                 isPreparedRelocation,
@@ -3403,7 +3446,7 @@ export class Paginator extends HTMLElement {
         }
         if (this.atStart) return
         const page = this.#renderedPage - 1
-        // Out of range — skip animation, go straight to previous section
+        // Out of range — hand off to the previous section page turn
         if (page < 0) return true
         await this.#scrollToPage(page, 'page', true)
         return false
@@ -3423,7 +3466,7 @@ export class Paginator extends HTMLElement {
         if (this.atEnd) return
         const page = this.#renderedPage + 1
         const pages = this.#renderedPages
-        // Out of range — skip animation, go straight to next section
+        // Out of range — hand off to the next section page turn
         if (page >= pages) return true
         await this.#scrollToPage(page, 'page', true)
         return false
